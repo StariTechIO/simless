@@ -39,6 +39,26 @@ enum SimlessHost {
     /// side effects (analytics, network sync) that a render host should not do.
     static var isActive: Bool { ProcessInfo.processInfo.arguments.contains("--simless-port") }
 
+    /// Short waits that wake on time: macOS coalesces the timers of a host started under a launchd daemon (a Compute
+    /// Mac's), where a 16 ms main-queue timer fired after 139 ms; a `.strict` timer with no leeway is exempt (IOS-672).
+    private static func strictAfter(_ seconds: Double, _ body: @escaping () -> Void) {
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        t.schedule(deadline: .now() + seconds, leeway: .nanoseconds(0))
+        t.setEventHandler { t.cancel(); body() }
+        t.resume()
+    }
+
+    /// `RunLoop.main.run(until:)` for `seconds`, woken on time by a strict timer.
+    private static func strictRun(_ seconds: Double) {
+        let end = Date().addingTimeInterval(seconds)
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        t.schedule(deadline: .now() + seconds, leeway: .nanoseconds(0))
+        t.setEventHandler {}
+        t.resume()
+        defer { t.cancel() }
+        repeat { _ = RunLoop.main.run(mode: .default, before: end) } while Date() < end
+    }
+
     private static var registry = SimlessRegistry()
     private static var patchGeneration = 0
     private static var renders = 0
@@ -326,7 +346,7 @@ enum SimlessHost {
             NotificationCenter.default.post(name: Notification.Name("simless.app.live"), object: asked)
             let live = asked["live"] as? Int
             if turns < 6 || (live ?? 0) > 0 && Date().timeIntervalSince(started) < 2 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { MainActor.assumeIsolated { turn() } }
+                strictAfter(0.016) { MainActor.assumeIsolated { turn() } }
                 return
             }
             typealias Reset = @convention(c) (UnsafePointer<CChar>) -> Int32
@@ -425,7 +445,7 @@ enum SimlessHost {
         case .failure(let r): return r
         case .success(let m):
             // One frame for SwiftUI to commit, then lay out again.
-            RunLoop.main.run(until: Date().addingTimeInterval(0.016))
+            strictRun(0.016)
             m.host.view.layoutIfNeeded()
             return finish(m, req)
         }
@@ -447,7 +467,7 @@ enum SimlessHost {
             func frame() {
                 m.host.view.layoutIfNeeded()
                 if Date() < until {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { MainActor.assumeIsolated { frame() } }
+                    strictAfter(0.016) { MainActor.assumeIsolated { frame() } }
                 } else {
                     reply(finish(m, req))
                 }
