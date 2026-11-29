@@ -10,10 +10,10 @@ import ObjectiveC
 /// touches (touch.m) into the app's hidden window.
 enum UIAutomation {
     static let commands: Set<String> = [
-        "ui.ready", "ui.snapshot", "ui.idle", "ui.tap", "ui.drag", "ui.swipe", "ui.type", "ui.scrollToVisible",
+        "ui.ready", "ui.snapshot", "ui.idle", "ui.tap", "ui.tapMatching", "ui.drag", "ui.swipe", "ui.type", "ui.scrollToVisible",
         "ui.pickerWheel", "ui.slider", "ui.screenshot", "ui.orientation", "ui.background", "ui.foreground",
         "ui.state", "ui.openURL", "ui.externalURLs", "ui.audit", "ui.appearance", "ui.flush", "ui.update",
-        "ui.wait", "ui.settle",
+        "ui.wait", "ui.settle", "ui.layoutAll",
     ]
     static func handles(_ cmd: String) -> Bool { commands.contains(cmd) }
 
@@ -71,6 +71,11 @@ enum UIAutomation {
         return String(cString: thrown)
     }
 
+    private static func tapFrame(_ value: Any?) -> [Double]? {
+        if let frame = value as? [Double] { return frame }
+        return (value as? [CGFloat])?.map { Double($0) }
+    }
+
     private static func perform(_ cmd: String, _ req: [String: Any]) -> [String: Any] {
         switch cmd {
         case "ui.ready":
@@ -87,6 +92,17 @@ enum UIAutomation {
             return ["ok": true]
         case "ui.update":
             return ["ok": true, "updated": ScreenUpdates.apply()]
+        case "ui.layoutAll":
+            // Apply what a screenshot does to give every window frames (a presented sheet's included): each
+            // window view's screen updates and a layout, with no image drawn or encoded.
+            ScreenUpdates.apply()
+            for window in UIAutomation.appWindows {
+                for view in window.subviews where !view.isHidden && view.alpha > 0 {
+                    _ = view.snapshotView(afterScreenUpdates: true)
+                    view.layoutIfNeeded()
+                }
+            }
+            return ["ok": true]
         case "ui.idle":
             let settled = Idle.wait(timeout: req["timeout"] as? Double ?? 2)
             return ["ok": true, "settled": settled, "busy": settled ? "" : Idle.lastBusy]
@@ -99,6 +115,24 @@ enum UIAutomation {
             Waiter.layOut()
             _ = Snapshotter.take()
             return ["ok": true, "settled": settled, "busy": settled ? "" : Idle.lastBusy]
+        case "ui.tapMatching":
+            // Resolve the current target and dispatch in one turn of the main queue.
+            ScreenUpdates.apply()
+            let (nodes, generation) = Snapshotter.take()
+            guard let target = Waiter.best(nodes, req),
+                  let ref = target["ref"] as? Int,
+                  let frame = tapFrame(target["frame"]), frame.count == 4,
+                  frame[2] > 0, frame[3] > 0,
+                  target["hittable"] as? Bool != false,
+                  req["requireEnabled"] as? Bool != true || target["enabled"] as? Bool != false else {
+                return ["ok": true, "tapped": false]
+            }
+            var result = perform("ui.tap", [
+                "ref": ref, "generation": generation,
+                "x": frame[0] + frame[2] / 2, "y": frame[1] + frame[3] / 2,
+            ])
+            result["tapped"] = result["ok"] as? Bool == true
+            return result
         case "ui.tap":
             let p = point(req)
             let count = req["count"] as? Int ?? 1
@@ -195,7 +229,29 @@ enum UIAutomation {
                                 velocity: req["velocity"] as? Double ?? 1200)
             return ["ok": e == nil, "error": e as Any]
         case "ui.type":
-            let e = Keyboard.type(req["text"] as? String ?? "")
+            let text = req["text"] as? String ?? ""
+            let wholeText = req["wholeText"] as? Bool == true
+            if req["query"] != nil {
+                ScreenUpdates.apply()
+                Waiter.layOut()
+                let (nodes, generation) = Snapshotter.take()
+                guard let node = Waiter.best(nodes, req),
+                      let ref = node["ref"] as? Int,
+                      let frame = tapFrame(node["frame"]), frame.count == 4 else {
+                    return ["ok": false, "error": "no element has keyboard focus"]
+                }
+                let target = Snapshotter.object(["ref": ref, "generation": generation]) as? UIView
+                let center = CGPoint(x: frame[0] + frame[2] / 2, y: frame[1] + frame[3] / 2)
+                guard let field = (target is UIKeyInput ? target : Input.textInput(at: center)),
+                      let recipient = field as? UIKeyInput,
+                      field.isFirstResponder || field.becomeFirstResponder(),
+                      Keyboard.firstResponder() === field else {
+                    return ["ok": false, "error": "no element has keyboard focus"]
+                }
+                let e = Keyboard.type(text, wholeText: wholeText, recipient: recipient)
+                return ["ok": e == nil, "error": e as Any]
+            }
+            let e = Keyboard.type(text, wholeText: wholeText)
             return ["ok": e == nil, "error": e as Any]
         case "ui.scrollToVisible":
             guard let obj = Snapshotter.object(req) else { return ["ok": false, "error": "stale element"] }
@@ -788,6 +844,11 @@ enum Waiter {
     static func layOut() {
         guard let w = UIAutomation.renderWindow else { return }
         (w.rootViewController?.view ?? w).layoutIfNeeded()
+        // Lay out every window the app shows, a presented sheet's included, so content that arrives in a sheet after
+        // it opened is laid out within the wait rather than only by the driver's own layout between waits.
+        for window in UIAutomation.appWindows where window !== w {
+            for view in window.subviews where !view.isHidden { view.layoutIfNeeded() }
+        }
     }
 
     static func matches(_ n: [String: Any], _ query: String, prefix: Bool, contains: Bool) -> Bool {
@@ -816,7 +877,8 @@ enum Waiter {
     static func start(_ req: [String: Any], _ reply: @escaping ([String: Any]) -> Void) {
         let gone = req["gone"] as? Bool ?? false
         let deadline = Date().addingTimeInterval(req["timeout"] as? Double ?? 15)
-        let every = req["layOutEvery"] as? Double ?? 3
+        // Lay out frequently so a sheet's late content gets frames during the wait.
+        let every = min(req["layOutEvery"] as? Double ?? 3, 0.25)
         var laidOut = Date()
         var looks = 0
         func look() {
@@ -878,8 +940,9 @@ enum Idle {
         // the next query sees, so a glide gets longer than other animations.
         let glideDeadline = deadline.addingTimeInterval(4)
         var quiet = 0
+        lastBusy = ""
         while Date() < deadline || (gliding && Date() < glideDeadline) {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.016))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.008))
             if animating() { quiet = 0 } else { quiet += 1 }
             if quiet >= 3 { return true }
         }
@@ -1382,8 +1445,12 @@ enum Keyboard {
     }
 
     /// Types into whatever has keyboard focus: "\n" is the return key, U+0008 delete.
-    static func type(_ text: String) -> String? {
-        guard let r = firstResponder() as? UIKeyInput else { return "no element has keyboard focus" }
+    static func type(_ text: String, wholeText: Bool = false, recipient: UIKeyInput? = nil) -> String? {
+        guard let r = recipient ?? (firstResponder() as? UIKeyInput) else { return "no element has keyboard focus" }
+        if wholeText && !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\u{8}" }) {
+            r.insertText(text)
+            return nil
+        }
         for ch in text {
             switch ch {
             case "\u{8}": r.deleteBackward()
