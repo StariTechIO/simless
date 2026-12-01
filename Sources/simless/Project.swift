@@ -295,7 +295,8 @@ struct Workspace {
             Log.step("building \(config.scheme) for \(native ? "iOS" : "Designed-for-iPad") (log: \(buildLog))")
             func run(_ action: String) throws -> Shell.Result {
                 try Cleanup.retryingPoisonedCache(compilationCache) {
-                    try Shell.run(["xcodebuild", action,
+                    // The timing summary closes the log: what a slow build spent its time on, by task kind.
+                    try Shell.run(["xcodebuild", action, "-showBuildTimingSummary",
                                  "-project", project, "-scheme", config.scheme, "-configuration", "Debug",
                                  "-destination", destination, "-derivedDataPath", derivedData] + buildSettings,
                                 cwd: root, logPath: buildLog)
