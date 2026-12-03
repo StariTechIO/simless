@@ -14,6 +14,7 @@ simless: fast, headless, simulator-free SwiftUI checks for AI agents.
   simless render <fixture|all>     render and print the accessibility tree + issues
   simless start                    start this worktree's installed host if it is stopped (no build, about a second)
         and print {"slot", "port", "dir"} as JSON; `simless up` installs it first
+  simless current                  is the last build built from the files on disk? JSON {"current", "count", "changed"}; exit 1 when not
   simless act <fixture> <step>...  render, then tap/type/swipe/longpress/wait, then print the tree + issues
         steps: tap "<label|#id>"  type "<#id|label>" "<text>"  swipe up|down|left|right [on "<label|#id>"]
                longpress "<label|#id>"  wait <ms>   (and --device, --dark, --png, --json like render)
@@ -31,6 +32,7 @@ simless: fast, headless, simulator-free SwiftUI checks for AI agents.
         [--from <file|->]: test ids from a file or stdin, one per line, as the results JSON writes them
         (unit and UI ids can be mixed: both run, one exit code)
         [--allow-missing]: an id that matches no test is fine (by default it's not run, and the run fails)
+        [--no-build]: never build first; when files changed since the last build, say which and run nothing
   simless test ui [UITarget[/Class[/method]]...]   XCUITest UI tests, unchanged, in hidden hosts
         (naming a UI test target, class or test runs it the same way)
         [--jobs <hosts, default up to 4>] [--device iphone|ipad|iphone,ipad] [--timeout <seconds per test, default 600>]
@@ -349,6 +351,30 @@ func insertHook(in sourceDir: String) throws -> String? {
     return nil
 }
 
+/// The App's start hook, put back when it is gone. `simless init` writes the hook into a file the repository tracks,
+/// so a forced checkout (a build machine's, before every run) takes it away while `.simless.json` and the kit stay.
+/// A build without it makes an app whose host never starts, and counts the App's file as edited. Every build and
+/// every "is the build current" question starts here, so no caller can build or judge without it.
+func ensureHook(_ ws: Workspace) {
+    guard ws.config.hook != false, exists("\(ws.root)/\(ws.config.kitFile)") else { return }
+    for dir in ws.config.sourceDirs {
+        guard let result = try? insertHook(in: dir == "." ? ws.root : "\(ws.root)/\(dir)") else { continue }
+        if result.hasPrefix("added") { Log.step("the App's start hook was gone (a checkout took it away): \(result)") }
+        return
+    }
+}
+
+/// `simless current`: whether the last full build was built from the files on disk, as JSON, and which files differ.
+/// Exit 0 when it is, 1 when it is not. The one answer to "does this need a build", for a caller that decides itself.
+func cmdCurrent(_ args: Args) throws {
+    let ws = try Workspace.load()
+    ensureHook(ws)
+    let changed = BuildState.changed(ws).map { $0.hasPrefix(ws.root + "/") ? String($0.dropFirst(ws.root.count + 1)) : $0 }
+    let out: [String: Any] = ["current": changed.isEmpty, "count": changed.count, "changed": Array(changed.prefix(20))]
+    print(String(decoding: try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]), as: UTF8.self))
+    if !changed.isEmpty { exit(1) }
+}
+
 func cmdSkill(_ args: Args) throws {
     guard args.positional.first == "install" else { throw SimlessError("usage: simless skill install") }
     let dir = "\(Paths.home)/.claude/skills/simless"
@@ -413,6 +439,7 @@ func cmdStart(_ args: Args) throws {
 
 func cmdUp(_ args: Args) throws {
     let ws = try Workspace.load()
+    ensureHook(ws)
     Cleanup.capCompileCache(ws)
     let t = now()
     let buildStart = Date().timeIntervalSinceReferenceDate
@@ -917,6 +944,7 @@ do {
     case "up": if args.flags.contains("--json") { JSONReport.up(args) } else { try cmdUp(args) }
     case "render": try cmdRender(args)
     case "start": try cmdStart(args)
+    case "current": try cmdCurrent(args)
     case "reload": if args.flags.contains("--json") { JSONReport.reload(args) } else { try cmdReload(args) }
     case "act": try Act.run(args)
     case "test": try cmdTest(args)

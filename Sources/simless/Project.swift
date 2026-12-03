@@ -29,6 +29,7 @@ struct Config: Codable {
     var settle: Double?           // default --settle: ms each render gives the screen's async work (default 0)
     var isolate: Bool?            // native hosts get a sandbox of their own: write only their slot, read only their worktree
     var previews: Bool?           // fixtures from #Preview blocks and the App's root view (default true)
+    var hook: Bool?               // false: `simless up` never puts the App's start hook back (set after `init --no-hook`)
     var network: Network?
 
     struct Network: Codable {
