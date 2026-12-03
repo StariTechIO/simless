@@ -75,7 +75,7 @@ struct Workspace {
     /// compilation cache).
     static let sharedSettings = [
         "-skipMacroValidation", "-skipPackagePluginValidation",
-        "CODE_SIGNING_ALLOWED=NO", "COMPILATION_CACHE_ENABLE_CACHING=YES",
+        "CODE_SIGNING_ALLOWED=NO",
         // Nothing searches the index of these builds, and nothing reads their
         // debug info: failures name their file and line from the source,
         // crashes their functions from the symbol table. Without it builds are
@@ -152,7 +152,17 @@ struct Workspace {
     /// store (SIGBUS, "FS pagein error", in OnDiskHashMappedTrie::insertLazy; "The Xcode build system has crashed").
     var compilationCache: String { "\(work)/CompilationCache" }
     /// Every build of this worktree: the shared settings and its own compilation cache.
-    var buildSettings: [String] { Self.sharedSettings + ["COMPILATION_CACHE_CAS_PATH=\(compilationCache)"] }
+    var buildSettings: [String] {
+        Self.sharedSettings + (Self.compilationCacheOn
+            ? ["COMPILATION_CACHE_ENABLE_CACHING=YES", "COMPILATION_CACHE_CAS_PATH=\(compilationCache)"]
+            : ["COMPILATION_CACHE_ENABLE_CACHING=NO"])
+    }
+    /// Xcode's compilation cache, on unless SIMLESS_COMPILATION_CACHE=off. The cache makes a build of sources this
+    /// worktree built before quick (17 s for an app that compiles in 70 s), and a build that came from it leaves Swift
+    /// nothing to be incremental on: the first edit after it compiled every file of the app and its tests again (394
+    /// files, 69 s; the edit after that, 2 files, 9 s). A worktree whose build folder is kept and built on, edit after
+    /// edit (a build machine's task), turns it off: every build is then incremental on the last.
+    static var compilationCacheOn: Bool { ProcessInfo.processInfo.environment["SIMLESS_COMPILATION_CACHE"] != "off" }
     var products: String { "\(derivedData)/Build/Products" }
     var productsIphoneos: String { "\(products)/Debug-iphoneos" }
 
