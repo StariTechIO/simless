@@ -303,9 +303,12 @@ struct Workspace {
         let tokens = config.buildConcurrency ?? max(1, ProcessInfo.processInfo.activeProcessorCount / 5)
         try withBuildFolder { try withBuildToken(count: tokens) {
             let t = now()
+            let began = Date().timeIntervalSinceReferenceDate
             Log.step("building \(config.scheme) for \(native ? "iOS" : "Designed-for-iPad") (log: \(buildLog))")
+            BuildExplain.enable()
+            defer { BuildExplain.explain(derivedData: derivedData, since: began) }
             func run(_ action: String) throws -> Shell.Result {
-                try Cleanup.retryingPoisonedCache(compilationCache) {
+                try Cleanup.retryingPoisonedCache(compilationCache) { try BuildExplain.staged(log: buildLog) {
                     try Shell.run(["xcodebuild", action,
                                  "-project", project, "-scheme", config.scheme, "-configuration", "Debug",
                                  "-destination", destination, "-derivedDataPath", derivedData,
@@ -313,7 +316,7 @@ struct Workspace {
                                  // takes a minute to compile four files says what it was doing.
                                  "-showBuildTimingSummary"] + buildSettings,
                                 cwd: root, logPath: buildLog)
-                }
+                } }
             }
             var r = try run("build-for-testing")
             // A scheme without tests (a generated project's, say) has no test action
