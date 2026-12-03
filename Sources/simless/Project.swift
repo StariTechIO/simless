@@ -308,7 +308,10 @@ struct Workspace {
                 try Cleanup.retryingPoisonedCache(compilationCache) {
                     try Shell.run(["xcodebuild", action,
                                  "-project", project, "-scheme", config.scheme, "-configuration", "Debug",
-                                 "-destination", destination, "-derivedDataPath", derivedData] + buildSettings,
+                                 "-destination", destination, "-derivedDataPath", derivedData,
+                                 // Where the build's time went, by kind of task, at the end of its log: a build that
+                                 // takes a minute to compile four files says what it was doing.
+                                 "-showBuildTimingSummary"] + buildSettings,
                                 cwd: root, logPath: buildLog)
                 }
             }
@@ -321,7 +324,9 @@ struct Workspace {
             }
             Log.step("built in \(secs(t))")
         } }
+        let settingsStart = now()
         try captureSettings(project: project)
+        Log.step("build settings read in \(secs(settingsStart))")
     }
 
     // MARK: - Build settings needed to compile patches

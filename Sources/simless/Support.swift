@@ -103,6 +103,13 @@ struct Shell {
     /// `stdoutOnly`: discard stderr (for commands whose stdout is JSON).
     static func run(_ args: [String], cwd: String? = nil, env: [String: String] = [:],
                     logPath: String? = nil, useXcode: Bool = true, stdoutOnly: Bool = false) throws -> Result {
+        // Every xcodebuild that reads a project skips the check for newer package versions: the packages' versions are
+        // the checkout's Package.resolved, and without the flag each invocation first asks every package's remote
+        // (seconds to tens of seconds per call, on a slow network or a busy machine, before anything is built or listed).
+        var args = args
+        if args.first == "xcodebuild", args.count > 1, args[1] != "-version", !args.contains("-skipPackageUpdates") {
+            args.insert("-skipPackageUpdates", at: 1)
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: args[0].hasPrefix("/") ? args[0] : "/usr/bin/env")
         p.arguments = args[0].hasPrefix("/") ? Array(args.dropFirst()) : args
