@@ -189,7 +189,7 @@ enum UIAutomation {
             let field = Input.textInput(at: p)
             if field == nil, count == 1, duration < 0.3, let target = Snapshotter.object(req) ?? Snapshotter.element(at: p),
                Input.activates(target) {
-                if target.accessibilityActivate() { return ["ok": true, "how": "activate"] }
+                if target.accessibilityActivate() { let miss = Menus.lastMiss; Menus.lastMiss = ""; return ["ok": true, "how": "activate" + miss] }
                 // An element that merges its children (children: .ignore or .combine)
                 // can lose a Button's action; the Button is still one of the
                 // elements XCUITest sees under it.

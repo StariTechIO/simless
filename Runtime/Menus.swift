@@ -106,7 +106,30 @@ enum Menus {
         if let window = UIAutomation.keyWindow, let control = menuControl(in: window, at: point, element: obj.accessibilityFrame) {
             return openButtonMenu(from: control, at: point)
         }
+        lastMiss = describeMiss(obj, at: point)
         return false
+    }
+
+    /// DIAGNOSTIC (4 December 2026): what UIKit had when a tapped element opened no menu.
+    static var lastMiss = ""
+    private static func describeMiss(_ obj: NSObject, at point: CGPoint) -> String {
+        guard let window = UIAutomation.keyWindow else { return "no key window" }
+        var chain: [String] = []
+        var v = window.hitTest(point, with: nil)
+        while let cur = v, chain.count < 7 { chain.append(String(describing: type(of: cur)).suffix(40).description); v = cur.superview }
+        var controls: [String] = []
+        func walk(_ view: UIView, _ depth: Int) {
+            if let c = view as? UIControl {
+                let f = c.convert(c.bounds, to: nil)
+                if c.showsMenuAsPrimaryAction || c.contextMenuInteraction != nil || String(describing: type(of: c)).contains("Menu") {
+                    controls.append("\(String(describing: type(of: c)).suffix(30)) [\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height))] menu=\(c.showsMenuAsPrimaryAction) on=\(c.isEnabled) hidden=\(c.isHidden) a=\(c.alpha) inWin=\(c.window != nil)")
+                }
+            }
+            for sub in view.subviews { walk(sub, depth + 1) }
+        }
+        for w in UIAutomation.appWindows { walk(w, 0) }
+        let e = obj.accessibilityFrame
+        return " | element \(type(of: obj)) [\(Int(e.minX)),\(Int(e.minY)),\(Int(e.width)),\(Int(e.height))] | hit: \(chain.joined(separator: " < ")) | menu controls (\(controls.count)): \(controls.prefix(6).joined(separator: "; "))"
     }
 
     /// The front-most enabled control showing a menu as its primary action that contains `point` and covers the tapped
