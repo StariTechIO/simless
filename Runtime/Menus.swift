@@ -98,7 +98,30 @@ enum Menus {
         for start in [UIAutomation.keyWindow?.hitTest(point, with: nil), Snapshotter.view(of: obj)] {
             if let start, openButtonMenu(from: start, at: point) { return true }
         }
+        // UIKit's hit test can answer a view that is not under the menu's button in the view tree: SwiftUI layers a
+        // screen's shapes, text and platform views as siblings, and which one answers at a point depends on the whole
+        // screen (a fill drawn elsewhere, the order of rows). Walking up from it then never reaches the button, and the
+        // menu did not open though the element tapped was its button. So the window is searched for the menu button that
+        // sits where the tapped element is.
+        if let window = UIAutomation.keyWindow, let control = menuControl(in: window, at: point, element: obj.accessibilityFrame) {
+            return openButtonMenu(from: control, at: point)
+        }
         return false
+    }
+
+    /// The front-most enabled control showing a menu as its primary action that contains `point` and covers the tapped
+    /// element (most of each lies in the other, so a menu button merely behind some other element is not taken for it).
+    private static func menuControl(in view: UIView, at point: CGPoint, element: CGRect) -> UIControl? {
+        for sub in view.subviews.reversed() where !sub.isHidden && sub.alpha > 0.01 {
+            if let found = menuControl(in: sub, at: point, element: element) { return found }
+        }
+        guard let c = view as? UIControl, c.showsMenuAsPrimaryAction, c.isEnabled else { return nil }
+        let frame = c.convert(c.bounds, to: nil)
+        guard frame.contains(point), !element.isEmpty else { return nil }
+        let shared = frame.intersection(element)
+        let area = shared.isNull ? 0 : shared.width * shared.height
+        guard area >= 0.5 * frame.width * frame.height, area >= 0.5 * element.width * element.height else { return nil }
+        return c
     }
 
     private static func openButtonMenu(from start: UIView, at point: CGPoint) -> Bool {
