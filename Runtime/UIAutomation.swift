@@ -10,9 +10,10 @@ import ObjectiveC
 /// touches (touch.m) into the app's hidden window.
 enum UIAutomation {
     static let commands: Set<String> = [
-        "ui.ready", "ui.snapshot", "ui.idle", "ui.tap", "ui.drag", "ui.swipe", "ui.type", "ui.scrollToVisible",
+        "ui.ready", "ui.snapshot", "ui.idle", "ui.tap", "ui.tapMatching", "ui.drag", "ui.swipe", "ui.type", "ui.scrollToVisible",
         "ui.pickerWheel", "ui.slider", "ui.screenshot", "ui.orientation", "ui.background", "ui.foreground",
         "ui.state", "ui.openURL", "ui.externalURLs", "ui.audit", "ui.appearance", "ui.flush", "ui.update",
+        "ui.wait", "ui.settle", "ui.layoutAll",
     ]
     static func handles(_ cmd: String) -> Bool { commands.contains(cmd) }
 
@@ -27,6 +28,21 @@ enum UIAutomation {
     /// Runs a command and replies on the main thread.
     static func handle(_ cmd: String, _ req: [String: Any], reply: @escaping ([String: Any]) -> Void) {
         let rid = req["rid"] as? String
+        // A wait gives the run loop back between looks (Waiter.start): the app's screen updates (a sheet being presented)
+        // land in its own turns, as they did between a client's polls.
+        if cmd == "ui.wait" {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    enableAutomation()
+                    Waiter.start(req) { answer in
+                        var answer = answer
+                        if let rid { answer["rid"] = rid; Replies.store(rid, answer) }
+                        reply(answer)
+                    }
+                }
+            }
+            return
+        }
         // A run loop block, not the main queue: commands spin the run loop while
         // they wait (idle, touches, dismissals), and inside a main-queue block
         // the main queue couldn't drain, so the app's own async work would stall.
@@ -42,6 +58,9 @@ enum UIAutomation {
         CFRunLoopWakeUp(CFRunLoopGetMain())
     }
 
+    /// Runs `body`; returns the Objective-C exception it threw, if any.
+    static func catching(_ body: @escaping () -> Void) -> String? { catchingExceptions(body) }
+
     /// Runs `body`; returns the Objective-C exception it threw, if any (catch.m).
     private static func catchingExceptions(_ body: @escaping () -> Void) -> String? {
         final class Body { let run: () -> Void; init(_ run: @escaping () -> Void) { self.run = run } }
@@ -50,6 +69,11 @@ enum UIAutomation {
         guard let thrown = simless_catch({ Unmanaged<Body>.fromOpaque($0!).takeUnretainedValue().run() }, box.toOpaque()) else { return nil }
         defer { free(thrown) }
         return String(cString: thrown)
+    }
+
+    private static func tapFrame(_ value: Any?) -> [Double]? {
+        if let frame = value as? [Double] { return frame }
+        return (value as? [CGFloat])?.map { Double($0) }
     }
 
     private static func perform(_ cmd: String, _ req: [String: Any]) -> [String: Any] {
@@ -68,9 +92,47 @@ enum UIAutomation {
             return ["ok": true]
         case "ui.update":
             return ["ok": true, "updated": ScreenUpdates.apply()]
+        case "ui.layoutAll":
+            // Apply what a screenshot does to give every window frames (a presented sheet's included): each
+            // window view's screen updates and a layout, with no image drawn or encoded.
+            ScreenUpdates.apply()
+            for window in UIAutomation.appWindows {
+                for view in window.subviews where !view.isHidden && view.alpha > 0 {
+                    _ = view.snapshotView(afterScreenUpdates: true)
+                    view.layoutIfNeeded()
+                }
+            }
+            return ["ok": true]
         case "ui.idle":
             let settled = Idle.wait(timeout: req["timeout"] as? Double ?? 2)
             return ["ok": true, "settled": settled, "busy": settled ? "" : Idle.lastBusy]
+        case "ui.settle":
+            // After a step: idle, then the screen's pending updates and a layout of the mounted root (a navigation
+            // push lands only then, in a window with no scene), then one read of the tree (SwiftUI fills some labels
+            // only after they were read once). One request instead of idle, update and a full tree sent back.
+            let settled = Idle.wait(timeout: req["timeout"] as? Double ?? 2)
+            ScreenUpdates.apply()
+            Waiter.layOut()
+            _ = Snapshotter.take()
+            return ["ok": true, "settled": settled, "busy": settled ? "" : Idle.lastBusy]
+        case "ui.tapMatching":
+            // Resolve the current target and dispatch in one turn of the main queue.
+            ScreenUpdates.apply()
+            let (nodes, generation) = Snapshotter.take()
+            guard let target = Waiter.best(nodes, req),
+                  let ref = target["ref"] as? Int,
+                  let frame = tapFrame(target["frame"]), frame.count == 4,
+                  frame[2] > 0, frame[3] > 0,
+                  target["hittable"] as? Bool != false,
+                  req["requireEnabled"] as? Bool != true || target["enabled"] as? Bool != false else {
+                return ["ok": true, "tapped": false]
+            }
+            var result = perform("ui.tap", [
+                "ref": ref, "generation": generation,
+                "x": frame[0] + frame[2] / 2, "y": frame[1] + frame[3] / 2,
+            ])
+            result["tapped"] = result["ok"] as? Bool == true
+            return result
         case "ui.tap":
             let p = point(req)
             let count = req["count"] as? Int ?? 1
@@ -142,18 +204,41 @@ enum UIAutomation {
                     hops += 1
                 }
             }
+            // A UIKit control can lag its element, as a menu's button can (Menus.openButtonMenu): when the tapped element's own
+            // control is not under the point, the touch goes where the control really is. The answer names the view the
+            // touch landed on, so a touch that did nothing can be explained.
+            var at = p
+            var how = "touch"
+            if count == 1, let target = Snapshotter.object(req), let control = Snapshotter.view(of: target) as? UIControl, control.window != nil {
+                let frame = control.convert(control.bounds, to: nil)
+                if !frame.isEmpty, !frame.contains(p) { at = CGPoint(x: frame.midX, y: frame.midY); how = "touch at its view" }
+            }
+            let landed = UIAutomation.appWindows.reversed().compactMap { $0.hitTest($0.convert(at, from: nil), with: nil) }.first
+            how += " on " + (landed.map { String(String(describing: type(of: $0)).suffix(48)) } ?? "nothing")
+            // A navigation bar's button (Back, a bar item): its action is sent directly. A synthesized touch reached the real
+            // Back button of a stack inside a sheet and nothing was popped (4 December 2026, the touch reported as landing on
+            // _UIButtonBarButton), as the keyboard toolbar's buttons above are activated directly.
+            if count == 1, duration < 0.3,
+               let bar = sequence(first: landed, next: { $0?.superview }).compactMap({ $0 as? UIControl }).first(where: { String(describing: type(of: $0)).contains("ButtonBarButton") }),
+               bar.isEnabled {
+                let events = bar.allControlEvents
+                bar.sendActions(for: events.contains(.primaryActionTriggered) ? .primaryActionTriggered : .touchUpInside)
+                Input.spin(0.03)
+                return ["ok": true, "how": "bar button's action"]
+            }
             for i in 0..<count {
-                if let e = Input.tap(at: p, duration: duration) { return ["ok": false, "error": e] }
+                if let e = Input.tap(at: at, duration: duration) { return ["ok": false, "error": e] }
                 if i + 1 < count { Input.spin(0.05) }
             }
             // A text view takes focus once its tap recognizer has waited out a
-            // double tap; the next action (typing) needs it focused.
+            // double tap; the next action (typing) needs it focused, so it is
+            // focused now instead of after that wait (0.6 s on every field: in a
+            // window with no scene the recognizer often never fires at all).
             if count == 1, let field, !field.isFirstResponder {
-                let end = Date().addingTimeInterval(0.6)
-                while !field.isFirstResponder && Date() < end { Input.spin(0.02) }
-                if !field.isFirstResponder { _ = field.becomeFirstResponder() }
+                _ = field.becomeFirstResponder()
+                Input.spin(0.03)
             }
-            return ["ok": true, "how": "touch"]
+            return ["ok": true, "how": how]
         case "ui.drag":
             let from = req["from"] as? [Double] ?? [0, 0], to = req["to"] as? [Double] ?? [0, 0]
             let e = Input.drag(from: CGPoint(x: from[0], y: from[1]), to: CGPoint(x: to[0], y: to[1]),
@@ -166,7 +251,29 @@ enum UIAutomation {
                                 velocity: req["velocity"] as? Double ?? 1200)
             return ["ok": e == nil, "error": e as Any]
         case "ui.type":
-            let e = Keyboard.type(req["text"] as? String ?? "")
+            let text = req["text"] as? String ?? ""
+            let wholeText = req["wholeText"] as? Bool == true
+            if req["query"] != nil {
+                ScreenUpdates.apply()
+                Waiter.layOut()
+                let (nodes, generation) = Snapshotter.take()
+                guard let node = Waiter.best(nodes, req),
+                      let ref = node["ref"] as? Int,
+                      let frame = tapFrame(node["frame"]), frame.count == 4 else {
+                    return ["ok": false, "error": "no element has keyboard focus"]
+                }
+                let target = Snapshotter.object(["ref": ref, "generation": generation]) as? UIView
+                let center = CGPoint(x: frame[0] + frame[2] / 2, y: frame[1] + frame[3] / 2)
+                guard let field = (target is UIKeyInput ? target : Input.textInput(at: center)),
+                      let recipient = field as? UIKeyInput,
+                      field.isFirstResponder || field.becomeFirstResponder(),
+                      Keyboard.firstResponder() === field else {
+                    return ["ok": false, "error": "no element has keyboard focus"]
+                }
+                let e = Keyboard.type(text, wholeText: wholeText, recipient: recipient)
+                return ["ok": e == nil, "error": e as Any]
+            }
+            let e = Keyboard.type(text, wholeText: wholeText)
             return ["ok": e == nil, "error": e as Any]
         case "ui.scrollToVisible":
             guard let obj = Snapshotter.object(req) else { return ["ok": false, "error": "stale element"] }
@@ -251,6 +358,35 @@ enum UIAutomation {
     }
 
     static var keyWindow: UIWindow? { appWindows.last(where: \.isKeyWindow) ?? appWindows.last }
+}
+
+// MARK: - Strict clock
+
+/// Short waits that wake on time. macOS coalesces the timers of a process it treats as background, and a render host
+/// started under a launchd daemon (a Compute Mac's host) is one: there a 16 ms main-queue timer fired after 139 ms and a
+/// run loop's own wake-up as late, so every idle check, keystroke and settle frame took several times longer than on a
+/// developer's Mac (IOS-672, 29 November 2026). A `.strict` dispatch timer with no leeway is exempt from that coalescing.
+enum StrictClock {
+    /// Runs `body` on the main queue after `seconds`.
+    static func after(_ seconds: Double, _ body: @escaping () -> Void) {
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        t.schedule(deadline: .now() + max(0, seconds), leeway: .nanoseconds(0))
+        t.setEventHandler { t.cancel(); body() }
+        t.resume()
+    }
+
+    /// `RunLoop.main.run(mode:before:)` until `seconds` have passed, woken on time by a strict timer on the main queue.
+    static func run(_ seconds: Double, modes: [RunLoop.Mode] = [.default]) {
+        let end = Date().addingTimeInterval(seconds)
+        let t = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        t.schedule(deadline: .now() + max(0, seconds), leeway: .nanoseconds(0))
+        t.setEventHandler {}
+        t.resume()
+        defer { t.cancel() }
+        repeat {
+            for mode in modes { _ = RunLoop.main.run(mode: mode, before: end) }
+        } while Date() < end
+    }
 }
 
 // MARK: - Replies
@@ -393,6 +529,13 @@ enum ContentSize {
 enum Snapshotter {
     private static var refs: [NSObject] = []
     static func object(ref: Int) -> NSObject? { refs.indices.contains(ref) ? refs[ref] : nil }
+    /// Lets go of the last snapshot's elements (`app.reset`): they hold the app's views, and with them its state.
+    static func forget() {
+        refs = []
+        parents = [:]
+        types = [:]
+        generation += 1
+    }
     private static var generation = 0
 
     static func object(_ req: [String: Any]) -> NSObject? {
@@ -742,6 +885,79 @@ enum Hit {
 /// screen updates is what runs that update (a flush or a layout pass doesn't),
 /// and it costs 40 to 70 ms, so it runs only when a view the screen lists
 /// isn't in the window yet, or a collection view has updates it hasn't shown.
+/// `ui.wait`: waits in the host for an element to appear (or, with `gone`, to go) and answers the moment it does, or
+/// when the time runs out, instead of the client asking for the whole tree again and again. Matching is the journey
+/// driver's: `#id` matches the identifier; else the label exactly, or its start (`prefix`), or any part (`contains`),
+/// or the identifier or placeholder exactly; `types` keeps only those element types. Among matches, hittable ones first,
+/// then ones that are not automation-only. The mounted root is laid out every `layOutEvery` seconds while it waits: a
+/// navigation the app makes after a network call lands only when the screen is laid out.
+enum Waiter {
+    static func layOut() {
+        guard let w = UIAutomation.renderWindow else { return }
+        (w.rootViewController?.view ?? w).layoutIfNeeded()
+        // Lay out every window the app shows, a presented sheet's included, so content that arrives in a sheet after
+        // it opened is laid out within the wait rather than only by the driver's own layout between waits.
+        for window in UIAutomation.appWindows where window !== w {
+            for view in window.subviews where !view.isHidden { view.layoutIfNeeded() }
+        }
+    }
+
+    static func matches(_ n: [String: Any], _ query: String, prefix: Bool, contains: Bool) -> Bool {
+        let label = n["label"] as? String ?? ""
+        if query.hasPrefix("#") { return (n["id"] as? String) == String(query.dropFirst()) }
+        if prefix { return label.hasPrefix(query) }
+        if contains { return label.contains(query) }
+        return label == query || (n["id"] as? String) == query || (n["placeholder"] as? String) == query
+    }
+
+    static func best(_ nodes: [[String: Any]], _ req: [String: Any]) -> [String: Any]? {
+        let query = req["query"] as? String ?? ""
+        let prefix = req["prefix"] as? Bool ?? false, contains = req["contains"] as? Bool ?? false
+        let types = (req["types"] as? [Int]).map(Set.init)
+        let found = nodes.filter { n in
+            matches(n, query, prefix: prefix, contains: contains) && (types.map { $0.contains(n["type"] as? Int ?? -1) } ?? true)
+        }
+        func rank(_ n: [String: Any]) -> Int {
+            ((n["hittable"] as? Bool) == true ? 0 : 2) + ((n["automationOnly"] as? Bool) == true ? 1 : 0)
+        }
+        return found.enumerated().min { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }?.element
+    }
+
+    /// Looks now, and again every 50 ms on the main queue until the element is there (or gone) or the time runs out; the
+    /// run loop runs the app's own work between looks.
+    static func start(_ req: [String: Any], _ reply: @escaping ([String: Any]) -> Void) {
+        let gone = req["gone"] as? Bool ?? false
+        let deadline = Date().addingTimeInterval(req["timeout"] as? Double ?? 15)
+        // Lay out frequently so a sheet's late content gets frames during the wait.
+        let every = min(req["layOutEvery"] as? Double ?? 3, 0.25)
+        var laidOut = Date()
+        var looks = 0
+        func look() {
+            var answer: [String: Any]?
+            let thrown = UIAutomation.catching {
+                ScreenUpdates.apply()
+                let (nodes, generation) = Snapshotter.take()
+                looks += 1
+                let node = best(nodes, req)
+                if (node != nil) != gone {
+                    var r: [String: Any] = ["ok": true, "found": true, "generation": generation, "looks": looks]
+                    if let node { r["node"] = node }
+                    answer = r
+                } else if Date() >= deadline {
+                    answer = ["ok": true, "found": false, "generation": generation, "looks": looks]
+                } else if Date().timeIntervalSince(laidOut) >= every {
+                    layOut()
+                    laidOut = Date()
+                }
+            }
+            if let thrown { return reply(["ok": false, "error": "UIKit threw \(thrown) during ui.wait"]) }
+            if let answer { return reply(answer) }
+            StrictClock.after(0.05) { MainActor.assumeIsolated { look() } }
+        }
+        look()
+    }
+}
+
 enum ScreenUpdates {
     /// Whether there was an update to run.
     @discardableResult
@@ -775,8 +991,9 @@ enum Idle {
         // the next query sees, so a glide gets longer than other animations.
         let glideDeadline = deadline.addingTimeInterval(4)
         var quiet = 0
+        lastBusy = ""
         while Date() < deadline || (gliding && Date() < glideDeadline) {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.016))
+            StrictClock.run(0.008)
             if animating() { quiet = 0 } else { quiet += 1 }
             if quiet >= 3 { return true }
         }
@@ -888,8 +1105,8 @@ enum Input {
         let end = Date().addingTimeInterval(seconds)
         let tracking = RunLoop.Mode("UITrackingRunLoopMode")
         repeat {
-            RunLoop.main.run(mode: tracking, before: Date().addingTimeInterval(0.004))
-            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.004))
+            StrictClock.run(0.004, modes: [tracking])
+            StrictClock.run(0.004)
         } while Date() < end
     }
 
@@ -1041,7 +1258,7 @@ enum Scrolling {
             s = cur.superview
         }
         window.layoutIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        StrictClock.run(0.05)
     }
 }
 
@@ -1087,7 +1304,7 @@ enum Presentations {
         let atTop = scroll.map { $0.contentOffset.y <= -$0.adjustedContentInset.top + 1 } ?? true
         guard frame.contains(point), point.y < frame.minY + 120 || atTop else { return false }
         top.dismiss(animated: true)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        StrictClock.run(0.4)
         return true
     }
 
@@ -1279,15 +1496,19 @@ enum Keyboard {
     }
 
     /// Types into whatever has keyboard focus: "\n" is the return key, U+0008 delete.
-    static func type(_ text: String) -> String? {
-        guard let r = firstResponder() as? UIKeyInput else { return "no element has keyboard focus" }
+    static func type(_ text: String, wholeText: Bool = false, recipient: UIKeyInput? = nil) -> String? {
+        guard let r = recipient ?? (firstResponder() as? UIKeyInput) else { return "no element has keyboard focus" }
+        if wholeText && !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\u{8}" }) {
+            r.insertText(text)
+            return nil
+        }
         for ch in text {
             switch ch {
             case "\u{8}": r.deleteBackward()
             case "\n", "\r": r.insertText("\n")
             default: r.insertText(String(ch))
             }
-            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+            StrictClock.run(0.005)
         }
         return nil
     }
@@ -1390,7 +1611,12 @@ enum Screenshots {
         format.scale = 2
         let full = UIGraphicsImageRenderer(bounds: w.bounds, format: format).image { ctx in
             for window in UIAutomation.appWindows {
-                window.drawHierarchy(in: window.frame, afterScreenUpdates: true)
+                // A window that is never ordered on screen (the render host's) draws nothing as a whole, so each of
+                // its views is drawn in turn: the app's root, then a presented sheet's or alert's container above it.
+                for view in window.subviews where !view.isHidden && view.alpha > 0 {
+                    view.drawHierarchy(in: view.convert(view.bounds, to: window).offsetBy(dx: window.frame.minX, dy: window.frame.minY),
+                                       afterScreenUpdates: true)
+                }
             }
             if Keyboard.visible {
                 UIColor(white: 0.82, alpha: 1).setFill()

@@ -29,6 +29,7 @@ struct Config: Codable {
     var settle: Double?           // default --settle: ms each render gives the screen's async work (default 0)
     var isolate: Bool?            // native hosts get a sandbox of their own: write only their slot, read only their worktree
     var previews: Bool?           // fixtures from #Preview blocks and the App's root view (default true)
+    var hook: Bool?               // false: `simless up` never puts the App's start hook back (set after `init --no-hook`)
     var network: Network?
 
     struct Network: Codable {
@@ -70,13 +71,11 @@ struct Workspace {
 
     static let configName = ".simless.json"
     /// Settings every build of the app and its packages' tests shares, so
-    /// they reuse each other's work in one build folder.
-    static let buildSettings = [
+    /// they reuse each other's work in one build folder (with `buildSettings`'
+    /// compilation cache).
+    static let sharedSettings = [
         "-skipMacroValidation", "-skipPackagePluginValidation",
-        "CODE_SIGNING_ALLOWED=NO", "COMPILATION_CACHE_ENABLE_CACHING=YES",
-        // One content-addressed cache for every worktree: a new
-        // worktree's first build reuses what the others compiled.
-        "COMPILATION_CACHE_CAS_PATH=\(Paths.cache)/CompilationCache",
+        "CODE_SIGNING_ALLOWED=NO",
         // Nothing searches the index of these builds, and nothing reads their
         // debug info: failures name their file and line from the source,
         // crashes their functions from the symbol table. Without it builds are
@@ -148,6 +147,22 @@ struct Workspace {
         ProcessInfo.processInfo.environment["SIMLESS_STANDBY_IDLE_MINUTES"].flatMap(Int.init) ?? config.standbyIdleMinutes ?? min(idleMinutes, 10)
     }
     var derivedData: String { "\(work)/DerivedData" }
+    /// This worktree's content-addressed compilation cache. Each worktree has its own: one cache shared by several
+    /// builds at once (worktrees building side by side) crashed Xcode's build service in the cache's memory-mapped
+    /// store (SIGBUS, "FS pagein error", in OnDiskHashMappedTrie::insertLazy; "The Xcode build system has crashed").
+    var compilationCache: String { "\(work)/CompilationCache" }
+    /// Every build of this worktree: the shared settings and its own compilation cache.
+    var buildSettings: [String] {
+        Self.sharedSettings + (Self.compilationCacheOn
+            ? ["COMPILATION_CACHE_ENABLE_CACHING=YES", "COMPILATION_CACHE_CAS_PATH=\(compilationCache)"]
+            : ["COMPILATION_CACHE_ENABLE_CACHING=NO"])
+    }
+    /// Xcode's compilation cache, on unless SIMLESS_COMPILATION_CACHE=off. The cache makes a build of sources this
+    /// worktree built before quick (17 s for an app that compiles in 70 s), and a build that came from it leaves Swift
+    /// nothing to be incremental on: the first edit after it compiled every file of the app and its tests again (394
+    /// files, 69 s; the edit after that, 2 files, 9 s). A worktree whose build folder is kept and built on, edit after
+    /// edit (a build machine's task), turns it off: every build is then incremental on the last.
+    static var compilationCacheOn: Bool { ProcessInfo.processInfo.environment["SIMLESS_COMPILATION_CACHE"] != "off" }
     var products: String { "\(derivedData)/Build/Products" }
     var productsIphoneos: String { "\(products)/Debug-iphoneos" }
 
@@ -288,14 +303,20 @@ struct Workspace {
         let tokens = config.buildConcurrency ?? max(1, ProcessInfo.processInfo.activeProcessorCount / 5)
         try withBuildFolder { try withBuildToken(count: tokens) {
             let t = now()
+            let began = Date().timeIntervalSinceReferenceDate
             Log.step("building \(config.scheme) for \(native ? "iOS" : "Designed-for-iPad") (log: \(buildLog))")
+            BuildExplain.enable()
+            defer { BuildExplain.explain(derivedData: derivedData, since: began) }
             func run(_ action: String) throws -> Shell.Result {
-                try Cleanup.retryingPoisonedCache {
+                try Cleanup.retryingPoisonedCache(compilationCache) { try BuildExplain.staged(log: buildLog) {
                     try Shell.run(["xcodebuild", action,
                                  "-project", project, "-scheme", config.scheme, "-configuration", "Debug",
-                                 "-destination", destination, "-derivedDataPath", derivedData] + Self.buildSettings,
+                                 "-destination", destination, "-derivedDataPath", derivedData,
+                                 // Where the build's time went, by kind of task, at the end of its log: a build that
+                                 // takes a minute to compile four files says what it was doing.
+                                 "-showBuildTimingSummary"] + buildSettings,
                                 cwd: root, logPath: buildLog)
-                }
+                } }
             }
             var r = try run("build-for-testing")
             // A scheme without tests (a generated project's, say) has no test action
@@ -306,7 +327,9 @@ struct Workspace {
             }
             Log.step("built in \(secs(t))")
         } }
+        let settingsStart = now()
         try captureSettings(project: project)
+        Log.step("build settings read in \(secs(settingsStart))")
     }
 
     // MARK: - Build settings needed to compile patches

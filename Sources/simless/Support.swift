@@ -103,6 +103,13 @@ struct Shell {
     /// `stdoutOnly`: discard stderr (for commands whose stdout is JSON).
     static func run(_ args: [String], cwd: String? = nil, env: [String: String] = [:],
                     logPath: String? = nil, useXcode: Bool = true, stdoutOnly: Bool = false) throws -> Result {
+        // Every xcodebuild that reads a project skips the check for newer package versions: the packages' versions are
+        // the checkout's Package.resolved, and without the flag each invocation first asks every package's remote
+        // (seconds to tens of seconds per call, on a slow network or a busy machine, before anything is built or listed).
+        var args = args
+        if args.first == "xcodebuild", args.count > 1, args[1] != "-version", !args.contains("-skipPackageUpdates") {
+            args.insert("-skipPackageUpdates", at: 1)
+        }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: args[0].hasPrefix("/") ? args[0] : "/usr/bin/env")
         p.arguments = args[0].hasPrefix("/") ? Array(args.dropFirst()) : args
@@ -277,8 +284,18 @@ struct SlotRecord: Codable {
     var lastPatch: String?      // newest patch dylib; re-applied whenever the host relaunches
     var covered: [String]?      // fixtures the newest patch renders with the edits
     var stale: [String]?        // fixtures that reach an edit the newest patch doesn't cover
-    var kind: String?           // nil: the render host. "test": unit tests. "ui1"...: UI test app hosts
+    var kind: String?           // nil: the render host. "lane2"...: more render hosts. "test": unit tests. "ui1"...: UI test app hosts
     var slotID: String { "\(bundleBase).simless\(n)\(kind.map { "-" + $0 } ?? "")" }
+    /// A render host: the worktree's own (kind nil) or one of its lanes, each its own app copy from the same build, so
+    /// several drivers can each run a host of one worktree at once (`simless start --lane N`).
+    var isRenderHost: Bool { kind == nil || Self.laneNumber(kind) != nil }
+
+    /// The slot kind of render lane `n`: nil for lane 1 (the worktree's render host), "lane<n>" above it.
+    static func laneKind(_ n: Int) -> String? { n <= 1 ? nil : "lane\(n)" }
+    static func laneNumber(_ kind: String?) -> Int? {
+        guard let kind, kind.hasPrefix("lane"), let n = Int(kind.dropFirst(4)), n >= 2 else { return nil }
+        return n
+    }
     var dir: String { "\(Paths.slots)/\(slotID)" }
 }
 

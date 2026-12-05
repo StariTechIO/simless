@@ -65,7 +65,10 @@ enum TestEngine {
             count += bundles.count
         }
         let appTargets = (try? appTestTargets(ws)) ?? []
-        let hosts = defaultHosts(targetCount: count + appTargets.count, config: ws.config.tests)
+        // An app's unit-test target is usually split by class over several hosts (defaultHosts, classes): their slots
+        // are made here, side by side, so a test run makes none (one after another, 1.2 s each, in every run).
+        let hosts = max(defaultHosts(targetCount: count + appTargets.count, config: ws.config.tests),
+                        appTargets.isEmpty ? 1 : defaultHosts(targetCount: 1, config: ws.config.tests, classes: 8))
         let errors = Locked<[Error]>([])
         DispatchQueue.concurrentPerform(iterations: hosts) { i in
             do { _ = try RuntimeHost.slot(kind: i == 0 ? "test" : "test\(i + 1)", ws: ws) }
@@ -98,7 +101,8 @@ enum TestEngine {
     /// file it was built from changed, `simless up` runs first. (A run of
     /// package test targets alone after package edits doesn't need it: those
     /// build from current sources every run.) If that build fails, nothing runs.
-    static func ensureCurrentBuild(_ ws: Workspace, unitPart: [String]?, ui: Bool) throws {
+    static func ensureCurrentBuild(_ ws: Workspace, unitPart: [String]?, ui: Bool, noBuild: Bool = false) throws {
+        ensureHook(ws)
         let changed = BuildState.changed(ws)
         if changed.isEmpty { return }
         let packageDirs = ws.packages.map { URL(fileURLWithPath: "\(ws.root)/\($0)").standardizedFileURL.path + "/" }
@@ -108,6 +112,11 @@ enum TestEngine {
             && unitPart!.allSatisfy { packageTargets.contains(String($0.split(separator: "/").first ?? "")) }
         if packageOnly && onlyPackageTests { return }
         let shown = changed.prefix(3).map { $0.hasPrefix(ws.root + "/") ? String($0.dropFirst(ws.root.count + 1)) : $0 }
+        // A caller that builds itself (a build machine with its own settings and its own order) must never get a second
+        // build from here, with other settings, under hosts that are in use.
+        if noBuild {
+            throw SimlessError("the build is older than the files on disk (\(changed.count) changed: \(shown.joined(separator: ", "))\(changed.count > 3 ? ", ..." : "")) and --no-build was given: nothing ran")
+        }
         Log.step("\(changed.count) file(s) changed since the last build (\(shown.joined(separator: ", "))\(changed.count > 3 ? ", ..." : "")): building again before testing")
         do {
             try cmdUp(Args([]))
@@ -153,7 +162,7 @@ enum TestEngine {
         let files = (runsUnit ? [unitResults] : []) + (runsUI ? [uiResults] : [])
         planned(files)
         for f in files { writeFailure(ws: ws, file: f, reason: "running") }
-        try ensureCurrentBuild(ws, unitPart: runsUnit ? unitPart : nil, ui: runsUI)
+        try ensureCurrentBuild(ws, unitPart: runsUnit ? unitPart : nil, ui: runsUI, noBuild: given.flags.contains("--no-build"))
         var ok = true
         if runsUnit {
             var unitArgs = args

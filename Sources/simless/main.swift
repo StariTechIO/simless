@@ -12,6 +12,9 @@ simless: fast, headless, simulator-free SwiftUI checks for AI agents.
   simless up [--no-tests]          build for iOS, install this worktree's slot (unsigned), start its host;
         also prepares local packages' tests and the test hosts (--no-tests skips that)
   simless render <fixture|all>     render and print the accessibility tree + issues
+  simless start                    start this worktree's installed host if it is stopped (no build, about a second)
+        and print {"slot", "port", "dir"} as JSON; `simless up` installs it first
+  simless current                  is the last build built from the files on disk? JSON {"current", "count", "changed"}; exit 1 when not
   simless act <fixture> <step>...  render, then tap/type/swipe/longpress/wait, then print the tree + issues
         steps: tap "<label|#id>"  type "<#id|label>" "<text>"  swipe up|down|left|right [on "<label|#id>"]
                longpress "<label|#id>"  wait <ms>   (and --device, --dark, --png, --json like render)
@@ -29,6 +32,7 @@ simless: fast, headless, simulator-free SwiftUI checks for AI agents.
         [--from <file|->]: test ids from a file or stdin, one per line, as the results JSON writes them
         (unit and UI ids can be mixed: both run, one exit code)
         [--allow-missing]: an id that matches no test is fine (by default it's not run, and the run fails)
+        [--no-build]: never build first; when files changed since the last build, say which and run nothing
   simless test ui [UITarget[/Class[/method]]...]   XCUITest UI tests, unchanged, in hidden hosts
         (naming a UI test target, class or test runs it the same way)
         [--jobs <hosts, default up to 4>] [--device iphone|ipad|iphone,ipad] [--timeout <seconds per test, default 600>]
@@ -62,7 +66,7 @@ struct Args {
 
     init(_ raw: [String]) {
         let valued: Set<String> = ["--hosts", "--device", "--png", "--render", "--kit-dir", "--scheme", "--project", "--test-target", "--template",
-                                   "--locale", "--text-size", "--idiom", "--settle", "--timeout", "--runtime", "--sim-device", "--jobs", "--from"]
+                                   "--locale", "--text-size", "--idiom", "--settle", "--timeout", "--runtime", "--sim-device", "--jobs", "--from", "--lane"]
         let repeatable: Set<String> = ["--skip"]
         var i = 0
         while i < raw.count {
@@ -347,6 +351,30 @@ func insertHook(in sourceDir: String) throws -> String? {
     return nil
 }
 
+/// The App's start hook, put back when it is gone. `simless init` writes the hook into a file the repository tracks,
+/// so a forced checkout (a build machine's, before every run) takes it away while `.simless.json` and the kit stay.
+/// A build without it makes an app whose host never starts, and counts the App's file as edited. Every build and
+/// every "is the build current" question starts here, so no caller can build or judge without it.
+func ensureHook(_ ws: Workspace) {
+    guard ws.config.hook != false, exists("\(ws.root)/\(ws.config.kitFile)") else { return }
+    for dir in ws.config.sourceDirs {
+        guard let result = try? insertHook(in: dir == "." ? ws.root : "\(ws.root)/\(dir)") else { continue }
+        if result.hasPrefix("added") { Log.step("the App's start hook was gone (a checkout took it away): \(result)") }
+        return
+    }
+}
+
+/// `simless current`: whether the last full build was built from the files on disk, as JSON, and which files differ.
+/// Exit 0 when it is, 1 when it is not. The one answer to "does this need a build", for a caller that decides itself.
+func cmdCurrent(_ args: Args) throws {
+    let ws = try Workspace.load()
+    ensureHook(ws)
+    let changed = BuildState.changed(ws).map { $0.hasPrefix(ws.root + "/") ? String($0.dropFirst(ws.root.count + 1)) : $0 }
+    let out: [String: Any] = ["current": changed.isEmpty, "count": changed.count, "changed": Array(changed.prefix(20))]
+    print(String(decoding: try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys]), as: UTF8.self))
+    if !changed.isEmpty { exit(1) }
+}
+
 func cmdSkill(_ args: Args) throws {
     guard args.positional.first == "install" else { throw SimlessError("usage: simless skill install") }
     let dir = "\(Paths.home)/.claude/skills/simless"
@@ -384,9 +412,35 @@ func runningSlot(_ ws: Workspace) throws -> SlotRecord {
     return slot
 }
 
+/// The render lane `--lane N` names: 1 (the default) is the worktree's render host.
+func laneArg(_ args: Args) throws -> Int {
+    guard let raw = args.values["--lane"] else { return 1 }
+    guard let n = Int(raw), n >= 1, n <= 64 else { throw SimlessError("--lane takes a lane number from 1 to 64") }
+    return n
+}
+
+/// Starts the installed host without building: what `render` and `act` do on first use, on its own, so a caller that
+/// stops the host between runs (to wipe its data) gets it back in about a second instead of a `simless up`.
+/// `--lane N` (N >= 2) starts another render host of this worktree, its own app copy prepared from the worktree's build
+/// (an APFS clone, no build): several drivers each keep a host of one build, side by side.
+func cmdStart(_ args: Args) throws {
+    let ws = try Workspace.load()
+    let slot: SlotRecord
+    if let kind = SlotRecord.laneKind(try laneArg(args)) {
+        slot = try RuntimeHost.slot(kind: kind, ws: ws)
+        if slot.stats() == nil { try Slots.launch(slot, idleMinutes: ws.idleMinutes) }
+    } else {
+        slot = try runningSlot(ws)
+    }
+    let out: [String: Any] = ["slot": slot.slotID, "port": slot.port, "dir": slot.dir]
+    let data = try JSONSerialization.data(withJSONObject: out, options: [.sortedKeys])
+    print(String(decoding: data, as: UTF8.self))
+}
+
 func cmdUp(_ args: Args) throws {
     let ws = try Workspace.load()
-    Cleanup.capCompileCache()
+    ensureHook(ws)
+    Cleanup.capCompileCache(ws)
     let t = now()
     let buildStart = Date().timeIntervalSinceReferenceDate
     // Mark the build cache as ours before creating anything in it, so another
@@ -397,6 +451,7 @@ func cmdUp(_ args: Args) throws {
     let sourcesID = try ws.snapshotSources()
     // What this build is built from, as of its start (recorded once it succeeds).
     let inputs = BuildState.current(ws, previous: BuildState.load(ws) ?? [:])
+    Log.step("sources read in \(secs(t))")
     try? FileManager.default.removeItem(atPath: BuildState.path(ws))
     // Local packages' tests: the scheme's build-for-testing usually builds them
     // with the app. Sources as of now, for marking those bundles current.
@@ -689,7 +744,7 @@ func statusJSON() throws {
                                 "role": s.kind.map { $0.hasPrefix("test") ? "unit-tests" : "ui-tests" } ?? "renders"]
         if let use = RuntimeHost.usage(s) {
             h["state"] = "up"; h["memoryMB"] = (use.mb * 10).rounded() / 10; h["cpuPercent"] = (use.cpu * 10).rounded() / 10
-            if s.kind == nil, let st = s.stats() { h["patch"] = s.patch; h["renders"] = st["renders"] ?? 0 }
+            if s.isRenderHost, let st = s.stats() { h["patch"] = s.patch; h["renders"] = st["renders"] ?? 0 }
         } else {
             h["state"] = "down"
         }
@@ -703,8 +758,10 @@ func statusJSON() throws {
         let worktree = (try? String(contentsOfFile: "\(work)/\(dir)/worktree.txt", encoding: .utf8)) ?? dir
         return ["worktree": worktree, "gb": (Cleanup.sizeGB("\(work)/\(dir)") * 100).rounded() / 100]
     }
-    let cas = Cleanup.sizeGB("\(Paths.cache)/CompilationCache"), slots = Cleanup.sizeGB(Paths.slots)
-    let total = worktrees.reduce(0) { $0 + ($1["gb"] as? Double ?? 0) } + cas + slots
+    // Each worktree's compilation cache is inside its build folder (counted there); this is their sum.
+    let cas = ((try? FileManager.default.contentsOfDirectory(atPath: work)) ?? []).reduce(0) { $0 + Cleanup.sizeGB("\(work)/\($1)/CompilationCache") }
+    let slots = Cleanup.sizeGB(Paths.slots)
+    let total = worktrees.reduce(0) { $0 + ($1["gb"] as? Double ?? 0) } + slots
     let out: [String: Any] = [
         "simless": version, "hosts": hosts, "hostsUp": hosts.filter { $0["state"] as? String == "up" }.count, "testRuns": runs,
         "disk": ["path": Paths.cache, "totalGB": (total * 100).rounded() / 100, "limitGB": Cleanup.diskLimitGB(),
@@ -760,14 +817,14 @@ func cmdStatus(_ args: Args) throws {
     if state.slots.isEmpty { print("no hosts"); return }
     var totalMB = 0.0, running = 0
     for s in state.slots.sorted(by: { $0.port < $1.port }) {
-        let role = s.kind.map { $0.hasPrefix("test") ? "unit tests" : "UI tests" } ?? "renders"
+        let role = s.isRenderHost ? "renders" : s.kind.map { $0.hasPrefix("test") ? "unit tests" : "UI tests" } ?? "renders"
         if let use = RuntimeHost.usage(s) {
             totalMB += use.mb
             running += 1
             var line = "\(s.slotID)  :\(s.port)  up    \(role)  \(Int(use.mb)) MB  \(String(format: "%.0f", use.cpu))% CPU"
-            if s.kind == nil, let st = s.stats() { line += "  patch \(st["patch"] ?? 0)  renders \(st["renders"] ?? 0)" }
+            if s.isRenderHost, let st = s.stats() { line += "  patch \(st["patch"] ?? 0)  renders \(st["renders"] ?? 0)" }
             // What the app keeps in its data container (only test and UI hosts can say).
-            if s.kind != nil, let c = try? LineClient(port: s.port, timeout: 2), let u = try? c.call(["cmd": "usage"]),
+            if !s.isRenderHost, let c = try? LineClient(port: s.port, timeout: 2), let u = try? c.call(["cmd": "usage"]),
                let bytes = u["containerBytes"] as? Int {
                 line += "  data \(bytes / 1_048_576) MB"
             }
@@ -793,13 +850,13 @@ func cmdStatus(_ args: Args) throws {
         let worktree = (try? String(contentsOfFile: "\(Paths.cache)/work/\(dir)/worktree.txt", encoding: .utf8)) ?? dir
         return (worktree, gb("\(Paths.cache)/work/\(dir)"))
     }
-    let cas = gb("\(Paths.cache)/CompilationCache"), slots = gb("\(Paths.cache)/slots")
-    let total = builds.reduce(0) { $0 + $1.1 } + cas + slots
+    // Each worktree's compilation cache is inside its build folder, counted with it.
+    let slots = gb("\(Paths.cache)/slots")
+    let total = builds.reduce(0) { $0 + $1.1 } + slots
     print(String(format: "disk: %.1f GB in %@", total, Paths.cache))
     for (worktree, size) in builds.sorted(by: { $0.1 > $1.1 }) {
-        print(String(format: "  %.1f GB  builds and results for %@ (`simless clean` there frees it)", size, worktree))
+        print(String(format: "  %.1f GB  builds, results and compilation cache for %@ (`simless clean` there frees it; its cache is cleared above %.0f GB)", size, worktree, Cleanup.compileCacheLimitGB))
     }
-    print(String(format: "  %.1f GB  shared compilation cache (makes builds in new worktrees fast; cleared above %.0f GB)", cas, Cleanup.compileCacheLimitGB))
     print(String(format: "  %.1f GB  installed slots, as du counts them (mostly APFS clones of the builds, so less on the disk)", slots))
     print("  `simless clean --all` frees everything")
     let probe = state.slots.first { $0.kind == nil && $0.stats() != nil }
@@ -817,8 +874,13 @@ func cmdDown(_ args: Args) throws {
             print("kept the hosts of \(worktree): a test run is going on there")
         }
         slots.removeAll { busy.contains($0.worktree) && $0.worktree != here?.root }
+    } else if args.values["--lane"] != nil {
+        // One render lane's host, nothing else of the worktree: the other lanes, and test hosts, keep running.
+        guard let here else { throw SimlessError("not in a simless worktree") }
+        let kind = SlotRecord.laneKind(try laneArg(args))
+        slots = GlobalState.load().slots.filter { $0.worktree == here.root && $0.kind == kind }
     } else {
-        // This worktree's render host and its test and UI hosts.
+        // This worktree's render hosts and its test and UI hosts.
         guard let here else { throw SimlessError("not in a simless worktree; `simless down --all` stops every worktree's hosts") }
         slots = GlobalState.load().slots.filter { $0.worktree == here.root }
     }
@@ -831,7 +893,9 @@ func cmdDown(_ args: Args) throws {
         let mine = worktree == here?.root ? " (this worktree)" : ""
         print("stopping \(list.count) host(s) of \(worktree)\(mine): \(list.map(\.slotID).joined(separator: ", "))")
     }
-    for s in running { Slots.stop(s) }
+    // Every host at once: each stop waits for its own process (a render host up to 3 s, then up to 5 s more for any
+    // instance left), and one after another a worktree's hosts took 15 s at the end of every Nullpoint suite.
+    DispatchQueue.concurrentPerform(iterations: running.count) { Slots.stop(running[$0]) }
     print("stopped \(running.count) host(s); they start again on next use")
 }
 
@@ -880,6 +944,8 @@ do {
     case "init": try cmdInit(args)
     case "up": if args.flags.contains("--json") { JSONReport.up(args) } else { try cmdUp(args) }
     case "render": try cmdRender(args)
+    case "start": try cmdStart(args)
+    case "current": try cmdCurrent(args)
     case "reload": if args.flags.contains("--json") { JSONReport.reload(args) } else { try cmdReload(args) }
     case "act": try Act.run(args)
     case "test": try cmdTest(args)
