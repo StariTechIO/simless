@@ -137,6 +137,19 @@ final class Keychain: @unchecked Sendable {
         items = list
     }
 
+    /// Every item as stored, for a baton's capture (`ui.capture`).
+    func all() -> [[String: Any]] {
+        lock.lock(); defer { lock.unlock() }
+        return items
+    }
+
+    /// Puts captured items back as they were (`app.reset` with a baton): after a reset, the keychain holds exactly these.
+    func put(_ restored: [[String: Any]]) {
+        lock.lock(); defer { lock.unlock() }
+        items = restored
+        save()
+    }
+
     /// A fresh install's keychain: no items, in memory and on disk (`app.reset`).
     func clear() {
         lock.lock(); defer { lock.unlock() }

@@ -13,7 +13,7 @@ enum UIAutomation {
         "ui.ready", "ui.snapshot", "ui.idle", "ui.tap", "ui.tapMatching", "ui.drag", "ui.swipe", "ui.type", "ui.scrollToVisible",
         "ui.pickerWheel", "ui.slider", "ui.screenshot", "ui.orientation", "ui.background", "ui.foreground",
         "ui.state", "ui.openURL", "ui.externalURLs", "ui.audit", "ui.appearance", "ui.flush", "ui.update",
-        "ui.wait", "ui.settle", "ui.layoutAll",
+        "ui.wait", "ui.settle", "ui.layoutAll", "ui.capture",
     ]
     static func handles(_ cmd: String) -> Bool { commands.contains(cmd) }
 
@@ -92,6 +92,10 @@ enum UIAutomation {
             return ["ok": true]
         case "ui.update":
             return ["ok": true, "updated": ScreenUpdates.apply()]
+        case "ui.capture":
+            // A journey tree's baton: what the app holds now (Baton), for a test to record and replay.
+            UserDefaults.standard.synchronize()
+            return ["ok": true, "baton": Baton.capture()]
         case "ui.layoutAll":
             // Apply what a screenshot does to give every window frames (a presented sheet's included): each
             // window view's screen updates and a layout, with no image drawn or encoded.

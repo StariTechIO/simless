@@ -74,7 +74,7 @@ enum SimlessHost {
     }
     /// Bumped when the CLI needs something new from the kit; `simless up` asks
     /// for a `simless init` when the app's copy is older.
-    static let kitVersion = 8
+    static let kitVersion = 9  // 9: app.reset puts a captured baton back
 
     /// Call once from `App.init()`. No-op unless launched by `simless`.
     static func startIfRequested() {
@@ -143,6 +143,7 @@ enum SimlessHost {
         var idiom: String?         // "phone": report the phone idiom (Mac only; see render)
         var settleMs: Double?      // time for the screen's async work (.task, loads, animations) before it's read
         var defaults: [String: String]?  // app.reset: what to write to the app's standard defaults after the reset
+        var baton: String?         // app.reset: a captured baton (SimlessRuntime Baton) put back after the reset, before the mount
     }
 
     private struct Node: Encodable {
@@ -356,6 +357,14 @@ enum SimlessHost {
             let defaults = (try? JSONSerialization.data(withJSONObject: req.defaults ?? [:])).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
             let code = defaults.withCString { unsafeBitCast(sym, to: Reset.self)($0) }
             guard code == 0 else { return reply(Response(ok: false, error: "the app's home is not its own data; nothing was reset")) }
+            if let baton = req.baton {
+                typealias Restore = @convention(c) (UnsafePointer<CChar>, UnsafePointer<CChar>) -> Int32
+                guard let restore = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "simless_runtime_restore") else {
+                    return reply(Response(ok: false, error: "this host's SimlessRuntime cannot put a baton back"))
+                }
+                let put = baton.withCString { b in defaults.withCString { k in unsafeBitCast(restore, to: Restore.self)(b, k) } }
+                guard put == 0 else { return reply(Response(ok: false, error: "the baton could not be read; nothing of it was put back")) }
+            }
             let box = NSMutableDictionary()
             NotificationCenter.default.post(name: Notification.Name("simless.app.reset"), object: box)
             var r = Response()
