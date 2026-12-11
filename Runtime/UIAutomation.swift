@@ -102,6 +102,7 @@ enum UIAutomation {
                     view.layoutIfNeeded()
                 }
             }
+            Misplaced.rehome()
             return ["ok": true]
         case "ui.idle":
             let settled = Idle.wait(timeout: req["timeout"] as? Double ?? 2)
@@ -114,7 +115,7 @@ enum UIAutomation {
             ScreenUpdates.apply()
             Waiter.layOut()
             _ = Snapshotter.take()
-            return ["ok": true, "settled": settled, "busy": settled ? "" : Idle.lastBusy]
+            return ["ok": true, "settled": settled, "busy": settled ? "" : Idle.lastBusy, "rehomed": Misplaced.rehomed]
         case "ui.tapMatching":
             // Resolve the current target and dispatch in one turn of the main queue.
             ScreenUpdates.apply()
@@ -608,6 +609,7 @@ enum Snapshotter {
     }
 
     static func take() -> ([[String: Any]], Int) {
+        Misplaced.rehome()
         Keyboard.refreshAccessory()
         generation += 1
         refs = []
@@ -980,6 +982,39 @@ enum Waiter {
     }
 }
 
+/// A presentation a snapshot left behind, put back in its window. `snapshotView`/`drawHierarchy` with screen updates render a
+/// never-shown window's views inside UIKit's _UISnapshotWindow, and a presentation the app makes during that render (a sheet
+/// SwiftUI commits in the update the snapshot runs) gets its container view there: 0x0, outside every app window, its
+/// transition never finishing. The app holds it as shown; the screen and the tree show nothing (or elements with no
+/// frames). Each one is moved into the window of the controller presenting it, sized to it and laid out, and counted.
+/// **Why:** Nullpoint P-IOS-49, 11 December 2026: node starts' inspectors (1 to 12 of 102), Chat reopened by a tap, task
+/// and settings covers over an empty root: every one had its container in a 0x0 _UISnapshotWindow.
+enum Misplaced {
+    /// How many presentations this host has put back since it started.
+    static var rehomed = 0
+
+    static func rehome() {
+        for window in UIAutomation.appWindows {
+            var vc = window.rootViewController
+            var depth = 0
+            while let presenting = vc, let presented = presenting.presentedViewController, depth < 20 {
+                depth += 1
+                vc = presented
+                guard let pc = presented.presentationController, let container = pc.containerView, container.window !== window else { continue }
+                window.addSubview(container)
+                container.frame = window.bounds
+                container.setNeedsLayout()
+                container.layoutIfNeeded()
+                if let shown = pc.presentedView, shown.bounds.isEmpty {
+                    shown.frame = pc.frameOfPresentedViewInContainerView
+                    shown.layoutIfNeeded()
+                }
+                rehomed += 1
+            }
+        }
+    }
+}
+
 enum ScreenUpdates {
     /// Whether there was an update to run.
     @discardableResult
@@ -988,6 +1023,7 @@ enum ScreenUpdates {
         let root = w.rootViewController?.view ?? w
         guard pending(root, depth: 0) else { return false }
         _ = root.snapshotView(afterScreenUpdates: true)
+        Misplaced.rehome()
         return true
     }
 
@@ -1631,6 +1667,7 @@ enum Screenshots {
         guard let w = UIAutomation.keyWindow else { return ["ok": false, "error": "no window"] }
         let format = UIGraphicsImageRendererFormat()
         format.scale = 2
+        Misplaced.rehome()
         let full = UIGraphicsImageRenderer(bounds: w.bounds, format: format).image { ctx in
             for window in UIAutomation.appWindows {
                 // A window that is never ordered on screen (the render host's) draws nothing as a whole, so each of
