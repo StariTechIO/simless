@@ -3,6 +3,10 @@
 <!-- One section per version: `## 0.1.0 (2026-10-09)`. Notes for the next
      release go under `## Unreleased`. -->
 
+## Unreleased
+
+- **An alert's button runs its action** (StariTechIO fork, 2026-12-13). A tap on a UIAlertController's button (SwiftUI's `.alert`) ran nothing in an app whose host had no window scene: the touch landed on `_UIAlertControllerActionView`, whose selection is a gesture recognizer a synthesized touch often does not fire, so the alert stayed up and its action never ran (seen in an app's "Dismiss this feedback?" with a reason field). A tap on an alert's button now runs that action's handler and closes the alert, as UIKit does for a tapped button; a disabled action does nothing, as on a device (`Runtime/AlertActions.swift`, answered `alert action` or `alert action disabled`). The demo app's `AlertReason`, `AlertItemReason`, `AlertReason.OnSheet` and `AlertReason.Sheet` fixtures show an alert with a text field and a button enabled by it, plain, on a sheet, and on a page pushed in a sheet.
+
 ## 0.7.3 (2026-10-25)
 
 Fixes for the five issues reported on GitHub after 0.7.1: schemes with several test plans, UI tests on a shared base class, Swift Testing image attachments, a deprecation warning the kit put in every Debug build, and screens with an empty `.safeAreaBar`. Run `simless init` once to get kit 7, which the last two need.
